@@ -265,7 +265,7 @@ function validConfiguration(env) {
 	const edge = getEdgeBase(env);
 	const probe = env.ANSWERSHARE_PROBE;
 
-	if (!/^[a-z0-9-]{1,64}$/.test(tenant) || siteKey === '' || !edge) {
+	if (!/^[a-z0-9-]{1,64}$/.test(tenant) || !/^[!-~]{1,256}$/.test(siteKey) || !edge) {
 		return null;
 	}
 	if (probe !== undefined && !/^[A-Za-z0-9._:-]{1,64}$/.test(String(probe))) {
@@ -273,6 +273,32 @@ function validConfiguration(env) {
 	}
 
 	return { tenant, siteKey, edge, probe: probe === undefined ? null : String(probe) };
+}
+
+// Headers that carry credentials, visitor-controlled values, or AnswerShare's own configuration never supply the client IP.
+const CLIENT_IP_HEADER_DENYLIST = new Set([
+	'authorization',
+	'proxy-authorization',
+	'cookie',
+	'set-cookie',
+	'user-agent',
+	'referer',
+	'origin',
+	'host',
+	'forwarded',
+]);
+const CLIENT_IP_HEADER_DENIED_PREFIXES = ['x-forwarded-', 'x-answershare-'];
+
+function clientIpHeaderName(env) {
+	const configured = env.ANSWERSHARE_CLIENT_IP_HEADER;
+	if (typeof configured !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(configured)) {
+		return null;
+	}
+	const name = configured.toLowerCase();
+	if (CLIENT_IP_HEADER_DENYLIST.has(name) || CLIENT_IP_HEADER_DENIED_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+		return null;
+	}
+	return name;
 }
 
 function extraPrefixes(env) {
@@ -459,10 +485,7 @@ function buildEdgeHeaders(request, configuration, classification, env) {
 		headers.set('X-AnswerShare-Probe', configuration.probe);
 	}
 	if (classification.type === 'page' || classification.path === '/mcp') {
-		const configuredHeader = env.ANSWERSHARE_CLIENT_IP_HEADER;
-		const headerName = typeof configuredHeader === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(configuredHeader)
-			? configuredHeader
-			: null;
+		const headerName = clientIpHeaderName(env);
 		let ip;
 		if (headerName !== null) {
 			ip = request.headers.get(headerName);
