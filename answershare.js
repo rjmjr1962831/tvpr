@@ -354,7 +354,7 @@ function copyPageHeaders(edgeHeaders, requestUrl, headers) {
 		headers.set('Link', canonicalLinks.join(', '));
 	} else {
 		// A served AI variant always names the human page as canonical.
-		headers.set('Link', `<${requestUrl.origin}${requestUrl.pathname}>; rel="canonical"`);
+		headers.set('Link', `<https://${requestUrl.host}${requestUrl.pathname}>; rel="canonical"`);
 	}
 }
 
@@ -370,6 +370,8 @@ function makeServedResponse(edgeResponse, path, type, request, timer) {
 	const headers = new Headers();
 	if (type === 'page') {
 		headers.set('Content-Type', 'text/html; charset=utf-8');
+		// Never cache the AI variant under a human URL: the connector is the counter, and a site CDN must not store it
+		// (same rationale as the serve-bot-pages rewrite-origin exemption, geoai-85wbz).
 		headers.set('Cache-Control', 'private, no-store, max-age=0');
 		headers.set('Vary', 'User-Agent');
 		headers.set('Content-Security-Policy', 'sandbox');
@@ -638,6 +640,7 @@ export async function answershare(request, options = {}) {
 					|| !/cache/i.test(String(error?.message ?? ''))
 					|| controller.signal.aborted
 					|| body !== undefined
+					|| !('cache' in init)
 				) {
 					throw error;
 				}
