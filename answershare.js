@@ -260,8 +260,8 @@ function getEdgeBase(env) {
 }
 
 function validConfiguration(env) {
-	const tenant = typeof env.ANSWERSHARE_TENANT === 'string' ? env.ANSWERSHARE_TENANT : '';
-	const siteKey = typeof env.ANSWERSHARE_SITE_KEY === 'string' ? env.ANSWERSHARE_SITE_KEY : '';
+	const tenant = typeof env.ANSWERSHARE_TENANT === 'string' ? env.ANSWERSHARE_TENANT.trim() : '';
+	const siteKey = typeof env.ANSWERSHARE_SITE_KEY === 'string' ? env.ANSWERSHARE_SITE_KEY.trim() : '';
 	const edge = getEdgeBase(env);
 	const probe = env.ANSWERSHARE_PROBE;
 
@@ -332,11 +332,7 @@ function copyPageHeaders(edgeHeaders, requestUrl, headers) {
 		}
 	}
 
-	const link = edgeHeaders.get('Link');
-	if (!link) {
-		return;
-	}
-
+	const link = edgeHeaders.get('Link') ?? '';
 	const canonicalLinks = [];
 	for (const match of link.matchAll(/<([^>]+)>\s*([^,]*)/g)) {
 		if (!/\brel\s*=\s*(?:"[^"]*\bcanonical\b[^"]*"|'[^']*\bcanonical\b[^']*'|canonical)(?:\s|$)/i.test(match[2])) {
@@ -356,12 +352,15 @@ function copyPageHeaders(edgeHeaders, requestUrl, headers) {
 	}
 	if (canonicalLinks.length) {
 		headers.set('Link', canonicalLinks.join(', '));
+	} else {
+		// A served AI variant always names the human page as canonical.
+		headers.set('Link', `<${requestUrl.origin}${requestUrl.pathname}>; rel="canonical"`);
 	}
 }
 
 function makeServedResponse(edgeResponse, path, type, request, timer) {
 	const status = edgeResponse.status;
-	if (!((status >= 200 && status <= 299) || status === 404 || status === 410)) {
+	if (!EDGE_OK_STATUS(status)) {
 		return null;
 	}
 	if (edgeResponse.headers.has('Location') || edgeResponse.headers.has('Set-Cookie')) {
@@ -468,7 +467,7 @@ function buildEdgeHeaders(request, configuration, classification, env) {
 		'X-AnswerShare-Site-Key': configuration.siteKey,
 		'X-AnswerShare-Connector': `vercel/${VERSION}`,
 		'X-Forwarded-Host': bounded(requestUrl.host, 255),
-		'X-Forwarded-Proto': requestUrl.protocol === 'https:' ? 'https' : 'http',
+		'X-Forwarded-Proto': 'https',
 		'X-Forwarded-Uri': bounded(`${requestUrl.pathname}${requestUrl.search}`, 2000),
 		'X-Forwarded-Method': bounded(request.method.toUpperCase(), 16),
 		'X-Forwarded-User-Agent': bounded(request.headers.get('User-Agent') ?? '', 512),
@@ -486,10 +485,9 @@ function buildEdgeHeaders(request, configuration, classification, env) {
 	}
 	if (classification.type === 'page' || classification.path === '/mcp') {
 		const headerName = clientIpHeaderName(env);
-		let ip;
-		if (headerName !== null) {
-			ip = request.headers.get(headerName);
-		} else {
+		let ip = headerName === null ? null : request.headers.get(headerName);
+		// A configured header that is missing or not an IP address falls back to the Vercel-set headers.
+		if (ip === null || !/^[0-9a-fA-F:.]{3,64}$/.test(ip)) {
 			ip = request.headers.get('x-real-ip');
 			if (ip === null) {
 				ip = request.headers.get('x-forwarded-for')?.split(',', 1)[0].trim() ?? null;
@@ -512,6 +510,8 @@ function addMcpHeaders(request, headers) {
 	}
 }
 
+let configWarningLogged = false;
+
 // In-isolate circuit breaker: 5 consecutive edge failures open it for 300 s.
 const BREAKER_THRESHOLD = 5;
 const BREAKER_OPEN_MS = 300_000;
@@ -520,6 +520,7 @@ const breaker = { failures: 0, openUntil: 0 };
 export function resetBreaker() {
 	breaker.failures = 0;
 	breaker.openUntil = 0;
+	configWarningLogged = false;
 }
 
 function breakerOpen() {
@@ -543,6 +544,16 @@ function edgeHttpMethod(method) {
 	return method === 'GET' || method === 'HEAD' ? method : 'POST';
 }
 
+// Some runtimes reject the cache option; probing the Request constructor decides before any request is sent.
+const CACHE_OPTION_SUPPORTED = (() => {
+	try {
+		new Request('https://answershare.invalid/', { cache: 'no-store' });
+		return true;
+	} catch {
+		return false;
+	}
+})();
+
 const EDGE_OK_STATUS = (status) => (status >= 200 && status <= 299) || status === 404 || status === 410;
 
 export async function answershare(request, options = {}) {
@@ -550,6 +561,14 @@ export async function answershare(request, options = {}) {
 		const env = options.env ?? globalThis.process?.env ?? {};
 		const configuration = validConfiguration(env);
 		if (!configuration) {
+			if (!configWarningLogged) {
+				configWarningLogged = true;
+				try {
+					console.warn('AnswerShare connector disabled: ANSWERSHARE_TENANT, ANSWERSHARE_SITE_KEY, ANSWERSHARE_EDGE or ANSWERSHARE_PROBE is missing or invalid');
+				} catch {
+					// Logging must not affect request handling.
+				}
+			}
 			return undefined;
 		}
 
@@ -606,16 +625,24 @@ export async function answershare(request, options = {}) {
 				body,
 				redirect: 'manual',
 				signal: controller.signal,
-				cache: 'no-store',
 			};
+			if (CACHE_OPTION_SUPPORTED) {
+				init.cache = 'no-store';
+			}
 			let edgeResponse;
 			try {
 				edgeResponse = await edgeFetch(`${configuration.edge}/v1/route`, init);
 			} catch (error) {
-				if (!(error instanceof TypeError) || !/cache/i.test(String(error?.message ?? "")) || controller.signal.aborted) {
+				if (
+					!(error instanceof TypeError)
+					|| !/cache/i.test(String(error?.message ?? ''))
+					|| controller.signal.aborted
+					|| body !== undefined
+				) {
 					throw error;
 				}
-				const { cache, ...retryInit } = init;
+				const retryInit = { ...init };
+				delete retryInit.cache;
 				edgeResponse = await edgeFetch(`${configuration.edge}/v1/route`, retryInit);
 			}
 
