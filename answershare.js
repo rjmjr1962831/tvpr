@@ -1,6 +1,8 @@
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 const DEFAULT_EDGE = 'https://edge.answershare.com';
 const MAX_MCP_BODY = 64 * 1024;
+// IndexNow key verification file: /<key>.txt (the edge decides whether the key exists; any miss falls through to the origin).
+const INDEXNOW_KEY_PATH_RE = /^\/([A-Za-z0-9-]{8,128})\.txt$/;
 
 const LAYER_PATHS = new Set([
 	'/llms.txt',
@@ -207,6 +209,12 @@ export function classify(request, extraNeverPrefixes = []) {
 		return { type: 'passthrough', path: normalizedPath };
 	}
 
+	if (isIndexNowKeyPath(normalizedPath)) {
+		return ['GET', 'HEAD'].includes(parts.method)
+			? { type: 'layer', path: normalizedPath }
+			: { type: 'passthrough', path: normalizedPath };
+	}
+
 	if (LAYER_PATHS.has(normalizedPath)) {
 		const allowedMethod = parts.method === 'GET'
 			|| parts.method === 'HEAD'
@@ -227,6 +235,10 @@ export function classify(request, extraNeverPrefixes = []) {
 	}
 
 	return { type: 'passthrough', path: normalizedPath };
+}
+
+function isIndexNowKeyPath(path) {
+	return INDEXNOW_KEY_PATH_RE.test(path) && !LAYER_PATHS.has(path);
 }
 
 function hasStaticExtension(path) {
@@ -361,6 +373,10 @@ function copyPageHeaders(edgeHeaders, requestUrl, headers) {
 function makeServedResponse(edgeResponse, path, type, request, timer) {
 	const status = edgeResponse.status;
 	if (!EDGE_OK_STATUS(status)) {
+		return null;
+	}
+	// An IndexNow key file is served only on a 200; a 404/410 must fall through to the client origin, never mask its own files.
+	if (isIndexNowKeyPath(path) && status !== 200) {
 		return null;
 	}
 	if (edgeResponse.headers.has('Location') || edgeResponse.headers.has('Set-Cookie')) {
